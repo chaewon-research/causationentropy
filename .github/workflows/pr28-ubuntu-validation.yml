@@ -1,0 +1,77 @@
+name: PR 28 Ubuntu validation
+
+on:
+  push:
+    branches:
+      - 'review/pr28-ubuntu-ci-20261207'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python-version: ['3.10', '3.11', '3.12', '3.13']
+        include:
+          # Python 3.9 has no setup-python build for Ubuntu 26.04
+          # (ubuntu-latest), so keep 3.9 coverage on 22.04 while it is
+          # still supported. Remove this entry when 3.9 support is dropped.
+          - os: ubuntu-22.04
+            python-version: '3.9'
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Python ${{ matrix.python-version }}
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python-version }}
+
+    - name: Cache pip packages
+      uses: actions/cache@v3
+      with:
+        path: ~/.cache/pip
+        key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt', '**/pyproject.toml') }}
+        restore-keys: |
+          ${{ runner.os }}-pip-
+
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -e .[dev]
+
+    - name: Install and verify NumPy 2.x
+      if: ${{ matrix.python-version == '3.12' || matrix.python-version == '3.13' }}
+      run: |
+        python -m pip install "numpy>=2"
+        python -c "import numpy as np; major = int(np.__version__.split('.', 1)[0]); print('numpy', np.__version__); raise SystemExit(0 if major >= 2 else 1)"
+
+    - name: List installed packages
+      run: pip list
+
+    - name: Lint with flake8
+      run: |
+        # Stop the build if there are Python syntax errors or undefined names
+        flake8 causationentropy --count --select=E9,F63,F7,F82 --show-source --statistics
+        # Exit-zero treats all errors as warnings
+        flake8 causationentropy --count --exit-zero --max-complexity=10 --max-line-length=88 --statistics
+
+    - name: Check code formatting with Black
+      run: |
+        black --check --diff causationentropy/
+
+    - name: Sort imports with isort
+      run: |
+        isort --check-only --diff causationentropy/
+
+    - name: Type check with mypy
+      run: |
+        mypy causationentropy/ || true  # Allow mypy to fail for now
+
+    - name: Test with pytest
+      run: |
+        python -m pytest causationentropy/tests/ --cov=causationentropy --cov-report=xml --cov-report=term-missing -v
