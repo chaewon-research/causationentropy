@@ -1,8 +1,8 @@
-========
 Tutorials
-========
+=========
 
-This section contains practical examples of using the Causation Entropy library.
+This section provides practical examples and guides for using the
+``causationentropy`` package for causal network discovery from time-series data.
 
 .. toctree::
    :maxdepth: 2
@@ -10,38 +10,22 @@ This section contains practical examples of using the Causation Entropy library.
    basic_usage
 
 Interactive Notebooks
-====================
+---------------------
 
-For interactive examples, check out our Jupyter notebooks:
+The repository includes the following interactive Jupyter notebooks
+demonstrating different estimators and use cases:
 
-.. toctree::
-   :maxdepth: 1
-   :glob:
-
-   notebooks/*
-Create examples/basic_usage.rst:
-
-Basic Usage
-===========
-
-This example demonstrates the fundamental usage of the library.
-
-Simple Example
-==============
-
-.. code-block:: python
-
-   from causationentropy import discover_network
-
-   # Load your time series data (variables as columns, time as rows)
-   data = pd.read_csv('your_data.csv')
-
-   # Discover causal network
-   network = discover_network(data, method='standard', max_lag=5)
-
-.. figure:: ../_static/images/diagrams/basic_flow.png
-   :alt: Basic workflow diagram
-   :width: 600px
-   :align: center
-   
-   The `discover_network` method returns a NetworkX MultiDiGraph object.
+* `Quickstart Notebook <https://github.com/Center-For-Complex-Systems-Science/causationentropy/blob/main/notebooks/Quickstart.ipynb>`_ -
+  Introductory workflow and basic network discovery.
+* `Optimal Causation Entropy Tutorial <https://github.com/Center-For-Complex-Systems-Science/causationentropy/blob/main/notebooks/Optimal_Causation_Entropy_Tutorial.ipynb>`_ -
+  Detailed walk-through of the oCSE algorithm.
+* `Gaussian Causal Discovery Example <https://github.com/Center-For-Complex-Systems-Science/causationentropy/blob/main/notebooks/gaussian_causal_discovery_example.ipynb>`_ -
+  Network discovery under Gaussian assumptions.
+* `kNN Causal Discovery Example <https://github.com/Center-For-Complex-Systems-Science/causationentropy/blob/main/notebooks/knn_causal_discovery_example.ipynb>`_ -
+  Nonparametric causal discovery using k-Nearest Neighbors.
+* `Geometric kNN Causal Discovery Example <https://github.com/Center-For-Complex-Systems-Science/causationentropy/blob/main/notebooks/geometric_knn_causal_discovery_example.ipynb>`_ -
+  Nonparametric estimation using geometric kNN entropy corrections.
+* `KDE Causal Discovery Example <https://github.com/Center-For-Complex-Systems-Science/causationentropy/blob/main/notebooks/kde_causal_discovery_example.ipynb>`_ -
+  Nonparametric causal discovery using Kernel Density Estimation.
+* `Poisson Causal Discovery Example <https://github.com/Center-For-Complex-Systems-Science/causationentropy/blob/main/notebooks/poisson_causal_discovery_example.ipynb>`_ -
+  Causal discovery for count and event data with Poisson dynamics.

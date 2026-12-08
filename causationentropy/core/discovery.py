@@ -5,73 +5,65 @@ version = 1.1.0
 """
 
 import copy
+import warnings
 from typing import Dict, Tuple, Union
 
 import networkx as nx
 import numpy as np
 import pandas as pd
-from joblib import Parallel, delayed, effective_n_jobs
+from joblib import Parallel, delayed, effective_n_jobs, parallel_config
+from scipy.spatial import cKDTree
+from scipy.stats import rankdata
 from sklearn.linear_model import Lasso, LassoLarsIC
 
 from causationentropy.core.information.conditional_mutual_information import (
     conditional_mutual_information,
 )
-
-# Default seed for permutation tests. Independent streams are spawned per
-# target so serial and parallel execution consume the same randomness.
-_DISCOVER_NETWORK_SEED = 42
+from causationentropy.core.information.gaussian_shuffle_cache import (
+    GaussianShuffleCache,
+)
 
 
 def _validate_n_jobs(n_jobs):
-    """Normalize ``n_jobs`` to joblib's integer convention.
-
-    ``None`` means serial (1 job). ``-1`` means all processors. ``0`` is
-    invalid. Booleans are rejected because ``bool`` is a subclass of ``int``.
-    """
+    """Validate and normalize the requested number of parallel workers."""
     if n_jobs is None:
         return 1
     if isinstance(n_jobs, bool) or not isinstance(n_jobs, (int, np.integer)):
         raise ValueError(f"n_jobs must be an integer, got {type(n_jobs).__name__}")
     n_jobs = int(n_jobs)
     if n_jobs == 0:
-        raise ValueError(
-            "n_jobs=0 is invalid; use n_jobs=1 for serial execution "
-            "or n_jobs=-1 for all processors"
-        )
+        raise ValueError("n_jobs=0 is invalid; use 1 for serial execution")
     return n_jobs
 
 
 def _resolve_n_workers(n_jobs, n_targets):
-    """Worker count: requested jobs, but never more than the number of targets."""
-    n_jobs = _validate_n_jobs(n_jobs)
-    return max(1, min(effective_n_jobs(n_jobs), int(n_targets)))
+    """Resolve the worker count without scheduling more jobs than targets."""
+    return max(1, min(effective_n_jobs(_validate_n_jobs(n_jobs)), int(n_targets)))
 
 
-def _run_target_jobs(job_args, n_workers):
-    """Run per-target inference serially or with joblib.
+def _spawn_target_seeds(random_state, n_targets):
+    """Create deterministic, independent random streams for target variables.
 
-    Both paths call the same ``_discover_edges_for_target`` helper so the
-    oCSE mathematics is not duplicated.
+    A supplied Generator is advanced in place to obtain root entropy. Integer
+    seeds and None are handled by SeedSequence directly.
     """
-    if n_workers == 1:
-        return [_discover_edges_for_target(*args) for args in job_args]
-    # loky isolates BLAS via inner_max_num_threads so process workers do not
-    # oversubscribe CPU against NumPy's Accelerate/OpenMP threads.
-    return Parallel(n_jobs=n_workers, backend="loky", inner_max_num_threads=1)(
-        delayed(_discover_edges_for_target)(*args) for args in job_args
-    )
+    if isinstance(random_state, np.random.Generator):
+        entropy = random_state.integers(0, 2**32, size=4, dtype=np.uint32)
+        seed_sequence = np.random.SeedSequence(entropy)
+    else:
+        seed_sequence = np.random.SeedSequence(random_state)
+    return seed_sequence.spawn(n_targets)
 
 
 def _discover_edges_for_target(
     i,
-    rng_seed,
+    target_seed,
     series,
     X_lagged,
     Y_all,
     feature_names,
     method,
     max_lag,
-    T,
     alpha_forward,
     alpha_backward,
     n_shuffles,
@@ -79,23 +71,22 @@ def _discover_edges_for_target(
     metric,
     k_means,
     bandwidth,
+    only_return_significant,
     var_name,
 ):
-    """Infer parents of one target variable and return edge tuples.
-
-    Workers never touch the shared NetworkX graph. Each target gets its own
-    RNG from ``rng_seed`` so jobs do not share or duplicate a random stream.
-    """
-    rng = np.random.default_rng(rng_seed)
+    """Run oCSE for one target and return its edges without mutating the graph."""
+    rng = np.random.default_rng(target_seed)
     print(f"Estimating edges for node {i} ({var_name})")
 
-    Y = Y_all[:, [i]]  # shape: (T - max_lag, 1)
+    Y = Y_all[:, [i]]
     if method == "standard":
-        Z_init = []
-        for tau in range(1, max_lag + 1):
-            Z_init.append(series[max_lag - tau : T - tau, i])  # lagged Y_i
-        Z_init = np.column_stack(Z_init)  # shape: (T - max_lag, max_lag)
-        S = standard_optimal_causation_entropy(
+        Z_init = np.column_stack(
+            [
+                series[max_lag - tau : len(series) - tau, i]
+                for tau in range(1, max_lag + 1)
+            ]
+        )
+        selected = standard_optimal_causation_entropy(
             X_lagged,
             Y,
             Z_init,
@@ -108,8 +99,8 @@ def _discover_edges_for_target(
             k_means,
             bandwidth,
         )
-    if method == "alternative":
-        S = alternative_optimal_causation_entropy(
+    elif method == "alternative":
+        selected = alternative_optimal_causation_entropy(
             X_lagged,
             Y,
             rng,
@@ -121,34 +112,30 @@ def _discover_edges_for_target(
             k_means,
             bandwidth,
         )
-    if method == "information_lasso":
-        S = information_lasso_optimal_causation_entropy(X_lagged, Y, rng)
-    if method == "lasso":
-        S = lasso_optimal_causation_entropy(X_lagged, Y, rng)
+    elif method == "information_lasso":
+        selected = information_lasso_optimal_causation_entropy(X_lagged, Y, rng)
+    else:  # method == "lasso", validated by discover_network
+        selected = lasso_optimal_causation_entropy(X_lagged, Y, rng)
 
     edges = []
-    for s in S:
-        src_var, src_lag = feature_names[s]
+    selected_set = set(selected)
 
-        X_predictor = X_lagged[:, [s]]
-        Y_target = Y
-        other_selected = [idx for idx in S if idx != s]
-        Z_cond = X_lagged[:, other_selected] if other_selected else None
-
+    def evaluate_candidate(candidate, conditioning, is_significant):
+        src_var, src_lag = feature_names[candidate]
+        X_predictor = X_lagged[:, [candidate]]
         cmi = conditional_mutual_information(
             X_predictor,
-            Y_target,
-            Z_cond,
+            Y,
+            conditioning,
             method=information,
             metric=metric,
             k=k_means,
             bandwidth=bandwidth,
         )
-
         test_result = shuffle_test(
             X_predictor,
-            Y_target,
-            Z_cond,
+            Y,
+            conditioning,
             cmi,
             alpha=alpha_backward,
             rng=rng,
@@ -158,8 +145,33 @@ def _discover_edges_for_target(
             k_means=k_means,
             bandwidth=bandwidth,
         )
-        edges.append((src_var, src_lag, cmi, test_result["P_value"]))
+        edges.append((src_var, src_lag, cmi, test_result["P_value"], is_significant))
+
+    for candidate in selected:
+        other_selected = [idx for idx in selected if idx != candidate]
+        conditioning = X_lagged[:, other_selected] if other_selected else None
+        evaluate_candidate(candidate, conditioning, True)
+
+    if not only_return_significant:
+        conditioning = X_lagged[:, selected] if selected else None
+        for candidate in range(len(feature_names)):
+            if candidate not in selected_set:
+                evaluate_candidate(candidate, conditioning, False)
+
     return i, edges
+
+
+def _run_target_jobs(job_args, n_workers):
+    """Run the same per-target inference serially or through Joblib."""
+    if n_workers == 1:
+        return [_discover_edges_for_target(*args) for args in job_args]
+
+    # Joblib 1.3+ accepts inner_max_num_threads through parallel_config,
+    # not through the Parallel constructor.
+    with parallel_config(backend="loky", inner_max_num_threads=1):
+        return Parallel(n_jobs=n_workers)(
+            delayed(_discover_edges_for_target)(*args) for args in job_args
+        )
 
 
 def discover_network(
@@ -169,11 +181,13 @@ def discover_network(
     max_lag: int = 5,
     alpha_forward: float = 0.05,
     alpha_backward: float = 0.05,
-    metric: str = "euclidean",
+    metric: Union[str, None] = None,
     bandwidth="silverman",
     k_means: int = 5,
     n_shuffles: int = 200,
-    n_jobs=-1,
+    n_jobs=1,
+    random_state: Union[int, np.random.Generator, None] = 42,
+    only_return_significant: bool = True,
 ) -> nx.MultiDiGraph:
     r"""
     Infer a causal graph via Optimal Causation Entropy (oCSE).
@@ -237,16 +251,28 @@ def discover_network(
         require stronger evidence for causal relationships.
     alpha_backward : float, default=0.05
         Significance level for backward elimination permutation tests.
-    metric : str, default='euclidean'
-        Distance metric for k-NN based estimators.
+    metric : str or None, default=None
+        Distance metric for k-NN based estimators. None selects the estimator default.
     n_shuffles : int, default=200
         Number of permutations for statistical significance testing. Higher values
         provide more accurate p-value estimates but increase computational cost.
-    n_jobs : int, default=-1
-        Number of parallel jobs. Each target variable is an independent job.
-        ``1`` runs serially in the calling process. ``-1`` uses all available
-        processors. The worker count is never larger than the number of
-        target variables. ``0`` is invalid.
+    n_jobs : int, default=1
+        Number of parallel jobs. The default runs serially; use -1 for all
+        available processors or a positive integer to set the worker count.
+    random_state : int, numpy.random.Generator, or None, default=42
+        Controls the permutation-test random stream. An integer seed is
+        used to create independent random streams for each target. Repeated
+        calls with the same seed produce the same results across worker counts.
+        A Generator is advanced in place to derive the per-target streams.
+        Target-wise streams can produce different results from releases that
+        used one shared random stream across all targets.
+    only_return_significant : bool, default=True
+        If True (default), only statistically significant links are added to
+        the returned graph. If False, every tested ``(source, lag)`` candidate
+        for each target is added, with insignificant links marked by the
+        ``significant=False`` edge attribute. This is intended for small
+        networks only (e.g. delay-analysis plots), since it runs a CMI +
+        shuffle test for all ``n * max_lag`` candidates per target.
 
     Returns
     -------
@@ -258,17 +284,33 @@ def discover_network(
         - 'lag': Time delay :math:`\tau` of the causal relationship
         - 'cmi': Conditional mutual information value for this edge
         - 'p_value': Empirical p-value from permutation test
+        - 'significant': Whether the link passed the significance test
+          (only present when ``only_return_significant=False`` adds
+          insignificant links; significant links are then marked
+          ``significant=True``)
 
     Raises
     ------
     NotImplementedError
         If an unsupported method or information type is specified.
     ValueError
-        If the time series is too short for the chosen max_lag, or if
-        ``n_jobs`` is not a valid integer.
+        If the time series is too short for the chosen max_lag or ``n_jobs`` is invalid.
 
     Notes
     -----
+    The input is assumed to be a **stationary** time series. Remove trend and
+    seasonality before calling this function; a unit-root or strongly seasonal
+    process can produce spurious links. Check the prepared series with a
+    diagnostics such as ADF or KPSS alongside other evidence. No single test
+    proves stationarity. Variables may require different transformations;
+    keep their timestamps aligned after preprocessing.
+
+    The currently supported estimators do not implement symbolic entropy
+    estimation. For symbolic analysis with a compatible estimator, keep each
+    variable's partition fixed across time and lags; partitions may differ
+    between variables. Check the estimator's documentation to determine
+    whether it symbolizes internally or expects precomputed symbols.
+
     The algorithm's computational complexity is approximately :math:`O(T \cdot n^2 \cdot \tau_{max} \cdot N_{shuffle})`,
     where :math:`T` is the time series length, :math:`n` is the number of variables,
     :math:`\tau_{max}` is the maximum lag, and :math:`N_{shuffle}` is the number of permutations.
@@ -290,6 +332,9 @@ def discover_network(
     >>>
     >>> # Discover causal network
     >>> G = discover_network(data, max_lag=3, alpha_forward=0.01)
+    >>>
+    >>> # Independent shuffle-test replicate
+    >>> G_rep = discover_network(data, max_lag=3, random_state=0)
 
     References
     ----------
@@ -308,7 +353,6 @@ def discover_network(
         )
     n_jobs = _validate_n_jobs(n_jobs)
 
-    # Convert DataFrame to ndarray while keeping column labels
     if isinstance(data, pd.DataFrame):
         series = data.values
         var_names = list(data.columns)
@@ -320,26 +364,17 @@ def discover_network(
     if T <= max_lag + 2:
         raise ValueError("Time series too short for chosen max_lag.")
 
-    indices = np.arange(max_lag, T - 1)
-    # Step 1: Create lagged predictors and corresponding labels
     X_lagged = []
-    feature_names = []  # stores (var_idx, lag)
-    for j in range(n):  # variable index
-        for tau in range(1, max_lag + 1):  # lag from 1 to max_lag
-            col = series[max_lag - tau : T - tau, j]
-            X_lagged.append(col)
+    feature_names = []
+    for j in range(n):
+        for tau in range(1, max_lag + 1):
+            X_lagged.append(series[max_lag - tau : T - tau, j])
             feature_names.append((j, tau))
 
-    X_lagged = np.column_stack(X_lagged)  # shape: (T - max_lag, n * max_lag)
-    Y_all = series[max_lag:, :]  # aligned target matrix
+    X_lagged = np.column_stack(X_lagged)
+    Y_all = series[max_lag:, :]
+    target_seeds = _spawn_target_seeds(random_state, n)
 
-    # Step 2: Initialize causal graph
-    G = nx.MultiDiGraph()
-    G.add_nodes_from(var_names)
-
-    # Independent RNG per target so n_jobs=1 and n_jobs>1 match, and so
-    # workers never share or clone a single Generator stream.
-    target_seeds = np.random.SeedSequence(_DISCOVER_NETWORK_SEED).spawn(n)
     job_args = [
         (
             i,
@@ -350,7 +385,6 @@ def discover_network(
             feature_names,
             method,
             max_lag,
-            T,
             alpha_forward,
             alpha_backward,
             n_shuffles,
@@ -358,24 +392,22 @@ def discover_network(
             metric,
             k_means,
             bandwidth,
+            only_return_significant,
             var_names[i],
         )
         for i in range(n)
     ]
 
-    # Workers return edge lists; only this process mutates G.
-    n_workers = _resolve_n_workers(n_jobs, n)
-    results = _run_target_jobs(job_args, n_workers)
+    results = _run_target_jobs(job_args, _resolve_n_workers(n_jobs, n))
 
-    for i, edges in sorted(results, key=lambda item: item[0]):
-        for src_var, src_lag, cmi, p_value in edges:
-            G.add_edge(
-                var_names[src_var],
-                var_names[i],
-                lag=src_lag,
-                cmi=cmi,
-                p_value=p_value,
-            )
+    G = nx.MultiDiGraph()
+    G.add_nodes_from(var_names)
+    for i, edges in sorted(results, key=lambda result: result[0]):
+        for src_var, src_lag, cmi, p_value, is_significant in edges:
+            edge_data = {"lag": src_lag, "cmi": cmi, "p_value": p_value}
+            if not only_return_significant:
+                edge_data["significant"] = is_significant
+            G.add_edge(var_names[src_var], var_names[i], **edge_data)
 
     return G
 
@@ -915,6 +947,66 @@ def backward(
     return S
 
 
+def _build_z_neighbors(Z, shuffle_neighbors, rng):
+    """Build local donor sets in rank-normalized conditioning space."""
+    Z = np.asarray(Z, dtype=float)
+    if Z.ndim == 1:
+        Z = Z.reshape(-1, 1)
+    n_samples = Z.shape[0]
+    if n_samples == 0:
+        raise ValueError("Z must contain at least one sample.")
+    if shuffle_neighbors < 1:
+        raise ValueError("shuffle_neighbors must be at least 1.")
+    if not np.isfinite(Z).all():
+        raise ValueError("Z must contain only finite values.")
+    k = min(int(shuffle_neighbors), n_samples)
+    Z_search = rankdata(Z, axis=0, method="average") / n_samples
+    Z_search += 1e-10 * rng.standard_normal(Z_search.shape)
+    tree = cKDTree(Z_search)
+    neighbors = tree.query(Z_search, k=k, p=np.inf, eps=0.0)[1]
+    neighbors = np.asarray(neighbors, dtype=np.int64)
+    if neighbors.ndim == 1:
+        neighbors = neighbors.reshape(-1, 1)
+    return neighbors
+
+
+def _restricted_permutation(neighbors, rng):
+    """Choose local donor indices while minimizing duplicate reuse."""
+    n_samples = neighbors.shape[0]
+    shuffled_neighbors = neighbors.copy()
+    for row in shuffled_neighbors:
+        rng.shuffle(row)
+    order = rng.permutation(n_samples)
+    permutation = np.empty(n_samples, dtype=np.int64)
+    used = set()
+    for sample_index in order:
+        candidates = shuffled_neighbors[sample_index]
+        chosen = None
+        for candidate in candidates:
+            candidate = int(candidate)
+            if candidate not in used:
+                chosen = candidate
+                break
+        if chosen is None:
+            chosen = int(candidates[-1])
+        permutation[sample_index] = chosen
+        used.add(chosen)
+    return permutation
+
+
+def _indeterminate_shuffle_result(observed_cmi, n_completed=0, exceedances=0):
+    """Report undefined significance without asserting a spurious discovery."""
+    return {
+        "Threshold": float("nan"),
+        "Value": observed_cmi,
+        "Pass": False,
+        "P_value": float("nan"),
+        "N_Completed": n_completed,
+        "Early_Stopped": False,
+        "N_Exceeded": exceedances,
+    }
+
+
 def shuffle_test(
     X,
     Y,
@@ -927,107 +1019,187 @@ def shuffle_test(
     metric="euclidean",
     k_means=5,
     bandwidth="silverman",
+    early_stop=False,
+    shuffle_neighbors=5,
 ):
-    r"""
-    Permutation test for conditional mutual information significance.
+    r"""Test conditional mutual information with permutation surrogates.
 
-    This function performs a permutation test to assess the statistical significance of
-    the conditional mutual information I(X;Y|Z). The test generates a null distribution
-    by computing conditional mutual information on permuted versions of the predictor X,
-    while keeping Y and Z unchanged.
+    When the conditioning set Z is non-empty, surrogate predictors are generated
+    by reassigning rows of X among nearest neighbors in rank-normalized Z-space.
+    Small random jitter breaks distance ties in the neighbor search. This
+    approximately preserves the X-Z dependence structure under the conditional
+    independence null. When Z is absent, the function falls back to an ordinary
+    global row permutation.
 
-    The null hypothesis is that X and Y are conditionally independent given Z:
-
-    .. math::
-
-        H_0: I(X; Y | Z) = 0
-
-    The test statistic follows the distribution:
+    For a completed test, the Monte Carlo p-value uses the finite-sample add-one
+    correction
 
     .. math::
 
-        \text{CMI}_{\text{null}} \sim \text{Distribution under } H_0
-
-    Statistical significance is assessed by comparing the observed conditional mutual
-    information to the (1-α) percentile of the null distribution.
+        p = \frac{1 + \#\{T_{null} \ge T_{obs}\}}{n_{shuffles} + 1}.
 
     Parameters
     ----------
     X : array-like of shape (T, k_x)
-        Predictor variable(s) under test. Must be 2-D even when k_x=1.
+        Predictor variable(s) under test.
     Y : array-like of shape (T, 1)
-        Target variable column.
+        Target variable.
     Z : array-like of shape (T, k_z) or None
-        Current conditioning set. If None, tests marginal mutual information.
+        Conditioning set. Local restricted shuffling is used when Z is non-empty.
     observed_cmi : float
-        Conditional mutual information value computed on original (unshuffled) data.
+        CMI value computed on the unshuffled data.
     alpha : float, default=0.05
-        Significance level for the test. Lower values require stronger evidence.
+        Significance level.
     n_shuffles : int, default=500
-        Number of random permutations to generate for the null distribution.
+        Number of surrogate draws. A warning is issued if the minimum
+        attainable corrected p-value exceeds alpha.
     rng : int, numpy.random.Generator, or None
-        Random number generator or seed for reproducible results.
+        Random seed or generator.
     information : str, default='gaussian'
-        Information measure estimator type used for conditional mutual information.
+        Information estimator used to recompute surrogate CMI values.
+    metric : str, default='euclidean'
+        Metric forwarded to the information estimator.
+    k_means : int, default=5
+        Neighbor parameter forwarded to kNN-based estimators.
+    bandwidth : str or float, default='silverman'
+        Bandwidth forwarded to KDE-based estimators.
+    early_stop : bool, default=False
+        Opt-in futility stopping. Drawing stops once the smallest possible
+        full-budget corrected p-value is already greater than alpha, so the
+        candidate cannot pass even if every remaining shuffle is below the
+        observed statistic.
+    shuffle_neighbors : int, default=5
+        Number of nearest neighbors in Z-space available as local X donors.
 
     Returns
     -------
-    result : dict
-        Dictionary containing test results:
+    dict
+        Dictionary containing:
 
-        - 'Threshold': float, the (1-α) percentile of the null distribution
-        - 'Value': float, the observed conditional mutual information value
-        - 'Pass': bool, True if observed_cmi >= threshold (statistically significant)
-        - 'P_value': float, empirical p-value (proportion of null values >= observed)
+        - 'Threshold': the (1-alpha) percentile of the completed null values
+        - 'Value': the observed conditional mutual information
+        - 'Pass': whether the corrected permutation p-value passes alpha
+        - 'P_value': corrected p-value over the completed shuffles
+        - 'N_Completed': number of shuffles actually drawn
+        - 'Early_Stopped': whether drawing stopped before the full budget
+        - 'N_Exceeded': completed null values greater than or equal to observed
 
     Notes
     -----
-    The permutation test is based on the assumption that under the null hypothesis,
-    the predictor X is exchangeable with respect to the target Y when conditioned on Z.
-    This provides a non-parametric approach to significance testing that does not
-    require distributional assumptions.
+    For a full-budget run, ``Pass`` is defined by the corrected Monte Carlo
+    p-value rather than the percentile threshold. This keeps the reported
+    p-value and the significance decision consistent, including tied null
+    statistics.
 
-    For computational efficiency, consider reducing n_shuffles for preliminary analyses,
-    though this may reduce the precision of p-value estimates.
+    When ``early_stop`` truncates the run, ``Threshold`` and ``P_value`` are
+    based only on the completed shuffles and are therefore partial statistics.
+    The stopping decision uses the full-budget lower bound
 
-    Examples
-    --------
-    >>> import numpy as np
-    >>> from causationentropy.core.discovery import shuffle_test
-    >>>
-    >>> # Generate sample data
-    >>> X = np.random.randn(100, 1)
-    >>> Y = np.random.randn(100, 1)
-    >>> Z = np.random.randn(100, 2)
-    >>> observed = 0.15
-    >>>
-    >>> # Perform permutation test
-    >>> result = shuffle_test(X, Y, Z, observed, alpha=0.05, n_shuffles=1000)
-    >>> print(f"Significant: {result['Pass']}, p-value ≈ {1 - result['Value']/result['Threshold']:.3f}")
+    ``(1 + N_Exceeded) / (n_shuffles + 1)``.
+
+    Once this bound exceeds ``alpha``, the final corrected p-value cannot pass,
+    regardless of the remaining shuffles.
+
+    Early stopping consumes fewer random draws than a full run, so subsequent
+    tests sharing the same generator observe a shifted random stream. Repeated
+    runs with the same seed remain reproducible.
+
+    Non-finite observed or surrogate CMI values make the significance test
+    indeterminate. In that case, ``Pass`` is False, ``P_value`` and ``Threshold``
+    are NaN, and ``N_Completed`` counts the surrogate draws attempted.
+
+    References
+    ----------
+    Runge, J. (2018). Conditional independence testing based on a nearest-neighbor
+    estimator of conditional mutual information. AISTATS/PMLR 84.
+
+    Phipson, B. and Smyth, G. K. (2010). Permutation P-values should never be zero.
+    Statistical Applications in Genetics and Molecular Biology, 9(1).
     """
+    if n_shuffles < 1:
+        raise ValueError("n_shuffles must be at least 1.")
+    if shuffle_neighbors < 1:
+        raise ValueError("shuffle_neighbors must be at least 1.")
+    minimum_p_value = 1 / (n_shuffles + 1)
+    if minimum_p_value > alpha:
+        warnings.warn(
+            f"n_shuffles={n_shuffles} is too small for alpha={alpha}: "
+            "the minimum attainable p-value exceeds alpha. No candidate "
+            "can pass this test; increase n_shuffles.",
+            UserWarning,
+            stacklevel=2,
+        )
+    if not np.isfinite(observed_cmi):
+        return _indeterminate_shuffle_result(observed_cmi)
+
     rng = np.random.default_rng(rng)
     null_cmi = np.empty(n_shuffles)
+    neighbors = None
+
+    if Z is not None:
+        Z_array = np.asarray(Z)
+        if Z_array.size > 0 and shuffle_neighbors < len(X):
+            neighbors = _build_z_neighbors(Z_array, shuffle_neighbors, rng)
+
+    gaussian_cache = (
+        GaussianShuffleCache.build(X, Y, Z) if information == "gaussian" else None
+    )
+
+    exceedances = 0
+    n_completed = n_shuffles
 
     for i in range(n_shuffles):
-        X_perm = X[rng.permutation(len(X)), :]  # shuffle rows
-        null_cmi[i] = conditional_mutual_information(
-            X_perm,
-            Y,
-            Z,
-            method=information,
-            metric=metric,
-            k=k_means,
-            bandwidth=bandwidth,
-        )
+        if neighbors is None:
+            permutation = rng.permutation(len(X))
+        else:
+            permutation = _restricted_permutation(neighbors, rng)
 
+        if gaussian_cache is None:
+            X_perm = X[permutation, :]
+            null_cmi[i] = conditional_mutual_information(
+                X_perm,
+                Y,
+                Z,
+                method=information,
+                metric=metric,
+                k=k_means,
+                bandwidth=bandwidth,
+            )
+        else:
+            null_cmi[i] = gaussian_cache.evaluate(
+                permutation,
+                is_permutation=neighbors is None,
+                observed_cmi=observed_cmi,
+            )
+        if not np.isfinite(null_cmi[i]):
+            return _indeterminate_shuffle_result(observed_cmi, i + 1, exceedances)
+
+        if null_cmi[i] >= observed_cmi:
+            exceedances += 1
+
+        if early_stop:
+            full_budget_p_lower_bound = (1 + exceedances) / (n_shuffles + 1)
+            if full_budget_p_lower_bound > alpha:
+                n_completed = i + 1
+                break
+
+    null_cmi = null_cmi[:n_completed]
     threshold = np.percentile(null_cmi, 100 * (1 - alpha))
-    # Calculate p-value: proportion of null values >= observed value
-    p_value = np.mean(null_cmi >= observed_cmi)
+    p_value = (1 + exceedances) / (n_completed + 1)
+
+    if n_completed < n_shuffles:
+        passed = False
+    else:
+        passed = p_value <= alpha
+
     return {
-        "Threshold": threshold,
+        "Threshold": float(threshold),
         "Value": observed_cmi,
-        "Pass": observed_cmi >= threshold,
-        "P_value": p_value,
+        "Pass": bool(passed),
+        "P_value": float(p_value),
+        "N_Completed": n_completed,
+        "Early_Stopped": n_completed < n_shuffles,
+        "N_Exceeded": exceedances,
     }
 
 
